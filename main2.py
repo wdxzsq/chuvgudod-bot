@@ -352,11 +352,14 @@ TASKS = {
     },
     "2-3": {
         "short": "2.3", "icon": "🟨", "points": [15],
+        "min_files": 2,   # два скриншота (по одному на каждый канал), одним сообщением
         "title": "2 уровень · Задание 3",
         "text": (
             f"{balls(15)} за задание.\n"
-            "1. Подпишись на канал ЧувГУ в Макс: https://max.ru/chuvsu\n"
-            "2. Пришли в бот скриншот подписки.\n"
+            "1. Подпишись в Макс на два канала:\n"
+            "ЧувГУ — https://max.ru/chuvsu\n"
+            "«Поступай в ЧувГУ!» — https://max.ru/id2129009412_gos9\n"
+            "2. Пришли в бот 2 скриншота подписки одним сообщением.\n"
             f"3. {TAIL}"
         ),
     },
@@ -387,7 +390,7 @@ TASK_META = {
     "1-3": "Кто такой Ульянов И.Н. (ответ тремя словами)",
     "2-1": "История: фото с синим предметом, #мывчувгу (скриншот)",
     "2-2": "История: селфи с Ульяном, #мывчувгу (скриншот)",
-    "2-3": "Подписка на канал ЧувГУ в Макс (скриншот)",
+    "2-3": "Подписка на каналы «ЧувГУ» и «Поступай в ЧувГУ!» в Макс (2 скриншота)",
     "3-1": "История: фото на площадках 3 факультетов, #мывчувгу (3 скриншота)",
     "3-2": "История о мероприятии в концертном зале Дворца ЧувГУ, #мывчувгу (скриншот)",
     "extra": "История: фото на площадке Военного учебного центра, #мывчувгу (скриншот)",
@@ -745,6 +748,20 @@ def orders_summary():
     """-> (сколько покупок, на сколько баллов)"""
     with sqlite3.connect(DB_PATH) as db:
         return db.execute("SELECT COUNT(*), COALESCE(SUM(price), 0) FROM orders").fetchone()
+
+
+def log_db_state():
+    """В лог при старте: где лежит база и что в ней. Видно, сохраняются ли данные между перезапусками."""
+    try:
+        with sqlite3.connect(DB_PATH) as db:
+            users = db.execute("SELECT COUNT(*) FROM users WHERE fio IS NOT NULL AND phone IS NOT NULL").fetchone()[0]
+            submissions = db.execute("SELECT COUNT(*) FROM submissions").fetchone()[0]
+            orders = db.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+        size = os.path.getsize(DB_PATH) // 1024
+        logging.info("База данных: %s (%s КБ) — участников %s, отправок заданий %s, покупок %s",
+                     DB_PATH, size, users, submissions, orders)
+    except Exception:
+        logging.exception("Не удалось прочитать состояние базы")
 
 
 def ensure_user(user_id: int):
@@ -2614,6 +2631,18 @@ def _is_duplicate(event_object) -> bool:
     return False
 
 
+# Кнопки участника: нажимать их может только зарегистрированный (иначе — просьба пройти регистрацию).
+# Админские кнопки (mod:, ann:) и согласие (consent) проверку не проходят.
+PARTICIPANT_CALLBACKS = {"task", "quiz", "menu", "home", "profile", "rules", "shop", "lot", "buy", "orders", "ask"}
+
+
+async def _ask_to_register(event_object, user_id: int):
+    """Человека нет в базе (например, остались кнопки старого сообщения): убираем их и зовём на /start."""
+    mid = getattr(getattr(getattr(event_object, "message", None), "body", None), "mid", None)
+    await delete_message_safe(mid)
+    await bot.send_message(user_id=user_id, text=TEXT_NEED_REGISTRATION)
+
+
 if BaseMiddleware:
     class ErrorMiddleware(BaseMiddleware):
         """Ловит исключения в любом обработчике, отсекает дубли событий и пишет в лог медленные обработчики."""
@@ -2621,6 +2650,16 @@ if BaseMiddleware:
         async def __call__(self, handler, event_object, data):
             if _is_duplicate(event_object):
                 return
+            callback = getattr(event_object, "callback", None)
+            if callback is not None:
+                user_id = getattr(getattr(callback, "user", None), "user_id", None)
+                prefix = (getattr(callback, "payload", "") or "").split(":")[0]
+                if user_id and prefix in PARTICIPANT_CALLBACKS and not is_registered(user_id):
+                    try:
+                        await _ask_to_register(event_object, user_id)
+                    except Exception as error:
+                        await report_error(error)
+                    return
             started = time.perf_counter()
             try:
                 return await handler(event_object, data)
@@ -2867,6 +2906,7 @@ async def subscribe_webhook():
 async def lifespan(app: FastAPI):
     db_init()
     load_forced_phases()
+    log_db_state()
 
     # Защита от падений в обработчиках
     if BaseMiddleware:
