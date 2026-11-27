@@ -515,6 +515,8 @@ def db_init():
             "price INTEGER NOT NULL, "
             "created_at TEXT DEFAULT (datetime('now')))"
         )
+        # Ручные поправки остатков подарков (например, купили в другом боте)
+        db.execute("CREATE TABLE IF NOT EXISTS stock_adjust (lot_id TEXT PRIMARY KEY, delta INTEGER NOT NULL DEFAULT 0)")
         # Токены картинок, уже загруженных в MAX (чтобы не грузить файл при каждой отправке)
         db.execute("CREATE TABLE IF NOT EXISTS image_tokens (key TEXT PRIMARY KEY, token TEXT NOT NULL)")
         # Вопросы участников организаторам
@@ -764,6 +766,146 @@ def log_db_state():
         logging.exception("Не удалось прочитать состояние базы")
 
 
+# --- выгрузка в Excel для сверки с ВК ---
+def _msk(ts: str | None) -> str:
+    """Время из базы (UTC) -> «28.11.2026 13:05» по Москве."""
+    try:
+        return (datetime.strptime(ts, "%Y-%m-%d %H:%M:%S") + timedelta(hours=3)).strftime("%d.%m.%Y %H:%M")
+    except Exception:
+        return ts or ""
+
+
+def phone_key(phone: str | None) -> str:
+    """Телефон для сверки: только цифры, последние 10 (одинаково для +7…, 8…, 7…)."""
+    digits = re.sub(r"\D", "", phone or "")
+    return digits[-10:]
+
+
+STATUS_RU = {"pending": "На проверке", "approved": "Зачтено", "rejected": "Отклонено"}
+
+
+def build_export(path: Path):
+    """Собирает xlsx: участники, покупки, ответы на задания, остатки, справка."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    with sqlite3.connect(DB_PATH) as db:
+        users = db.execute(
+            "SELECT user_id, fio, phone FROM users WHERE fio IS NOT NULL AND phone IS NOT NULL ORDER BY fio"
+        ).fetchall()
+        earned = dict(db.execute(
+            "SELECT user_id, SUM(points) FROM submissions WHERE status = 'approved' GROUP BY user_id"
+        ).fetchall())
+        orders = db.execute(
+            "SELECT o.id, o.created_at, o.user_id, o.lot_id, o.price FROM orders o ORDER BY o.id"
+        ).fetchall()
+        subs = db.execute(
+            "SELECT created_at, user_id, task_id, status, points, moderator FROM submissions ORDER BY id"
+        ).fetchall()
+    info = {uid: (fio, phone) for uid, fio, phone in users}
+
+    bought: dict[int, list] = {}
+    spent: dict[int, int] = {}
+    for _, _, uid, lot_id, price in orders:
+        bought.setdefault(uid, []).append(lot_name(lot_id))
+        spent[uid] = spent.get(uid, 0) + price
+
+    keys = [phone_key(phone) for _, _, phone in users]
+    key_count = {k: keys.count(k) for k in set(keys)}
+
+    base = Font(name="Arial", size=10)
+    head_font = Font(name="Arial", size=10, bold=True, color="FFFFFF")
+    head_fill = PatternFill("solid", fgColor="1F4E9C")
+    warn_fill = PatternFill("solid", fgColor="FDE2E2")
+    wb = Workbook()
+
+    def sheet(title, headers, rows, text_cols=(), first=False):
+        ws = wb.active if first else wb.create_sheet()
+        ws.title = title
+        ws.append(headers)
+        for row in rows:
+            ws.append(row)
+        for cell in ws[1]:
+            cell.font, cell.fill = head_font, head_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        for row in ws.iter_rows(min_row=2):
+            for cell in row:
+                cell.font = base
+                if cell.column in text_cols:
+                    cell.number_format = "@"
+        for i, header in enumerate(headers, 1):
+            width = max([len(str(header))] + [len(str(r[i - 1])) for r in rows if i - 1 < len(r)])
+            ws.column_dimensions[get_column_letter(i)].width = min(max(width + 2, 10), 48)
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
+        return ws
+
+    # 1. участники
+    rows = []
+    for (uid, fio, phone), key in zip(users, keys):
+        points = earned.get(uid, 0)
+        rows.append([
+            fio, phone, key, uid, points, spent.get(uid, 0), points - spent.get(uid, 0),
+            len(bought.get(uid, [])), ", ".join(bought.get(uid, [])),
+            "ДА" if key_count[key] > 1 else "",
+        ])
+    ws = sheet("Участники", [
+        "ФИО", "Телефон", "Телефон для сверки (10 цифр)", "ID в Максе", "Заработано (баллов)",
+        "Потрачено (баллов)", "Осталось (баллов)", "Покупок", "Что куплено", "Повтор телефона в Максе",
+    ], rows, text_cols=(2, 3), first=True)
+    for row in ws.iter_rows(min_row=2):
+        if row[9].value == "ДА":
+            for cell in row:
+                cell.fill = warn_fill
+
+    # 2. покупки
+    sheet("Покупки", ["№", "Дата (МСК)", "ФИО", "Телефон", "Подарок", "Цена (баллов)"], [
+        [oid, _msk(ts), info.get(uid, ("—", "—"))[0], info.get(uid, ("—", "—"))[1], lot_name(lot_id), price]
+        for oid, ts, uid, lot_id, price in orders
+    ], text_cols=(4,))
+
+    # 3. ответы на задания
+    def task_title(task_id):
+        base_id = task_id[:-1] if task_id.endswith("q") and task_id[:-1] in TASKS else task_id
+        title = TASKS.get(base_id, {}).get("title", task_id)
+        return f"{title} (кнопки)" if base_id != task_id else title
+
+    sheet("Задания", ["Дата (МСК)", "ФИО", "Телефон", "Задание", "Статус", "Баллов", "Проверил"], [
+        [_msk(ts), info.get(uid, ("—", "—"))[0], info.get(uid, ("—", "—"))[1], task_title(task_id),
+         STATUS_RU.get(status, status), points, moderator or ""]
+        for ts, uid, task_id, status, points, moderator in subs
+    ], text_cols=(3,))
+
+    # 4. остатки
+    taken_orders, adjust = lot_orders_counts(), get_stock_adjust()
+    sheet("Остатки", ["№", "Подарок", "Цена (баллов)", "Всего", "Куплено в Максе", "Списано вручную", "Осталось"], [
+        [i, lot["name"], lot["price"], lot["stock"], taken_orders.get(lot["id"], 0),
+         adjust.get(lot["id"], 0), max(lot["stock"] - taken_orders.get(lot["id"], 0) - adjust.get(lot["id"], 0), 0)]
+        for i, lot in enumerate(LOTS, 1)
+    ])
+
+    # 5. справка
+    ws = wb.create_sheet("Справка")
+    notes = [
+        f"Выгрузка сформирована {datetime.now(MSK):%d.%m.%Y %H:%M} (МСК).",
+        "Только данные Макс-бота: покупки и баллы в других ботах (ВК) здесь не учтены.",
+        "«Заработано» — сумма баллов по зачтённым заданиям (викторины и проверенные модератором).",
+        "«Телефон для сверки» — только цифры, последние 10: так +7 (999) 111-22-33, 8 999 111 22 33 и 79991112233 совпадут.",
+        "Для сверки с ВК сравнивайте этот столбец (и ФИО — без учёта регистра, «е» вместо «ё»).",
+        "Строки с «ДА» в «Повторе телефона» — один номер у нескольких аккаунтов Макса (подсвечены).",
+        "«Списано вручную» — поправки остатков командами /take и /put (например, купили в другом боте).",
+    ]
+    for note in notes:
+        ws.append([note])
+    ws.column_dimensions["A"].width = 120
+    for cell in ws["A"]:
+        cell.font = base
+    ws["A1"].font = Font(name="Arial", size=10, bold=True)
+
+    wb.save(path)
+
+
 def ensure_user(user_id: int):
     """Строка пользователя нужна заранее: к ней привязывается «живая» панель."""
     with sqlite3.connect(DB_PATH) as db:
@@ -820,6 +962,8 @@ def create_order(user_id: int, lot_id: str, price: int, stock: int | None = None
             "SELECT COALESCE(SUM(price), 0), COUNT(*) FROM orders WHERE user_id = ?", (user_id,)
         ).fetchone()
         taken = db.execute("SELECT COUNT(*) FROM orders WHERE lot_id = ?", (lot_id,)).fetchone()[0]
+        adjust = db.execute("SELECT delta FROM stock_adjust WHERE lot_id = ?", (lot_id,)).fetchone()
+        taken += adjust[0] if adjust else 0   # плюс списанное вручную
 
         if stock is not None and taken >= stock:
             result = ("stock", None)
@@ -845,14 +989,42 @@ def create_order(user_id: int, lot_id: str, price: int, stock: int | None = None
         db.close()
 
 
-def clear_orders() -> int:
-    """Удаляет все покупки (для тестов). -> сколько удалено"""
+# --- ручные поправки остатков (например, подарок купили в другом боте) ---
+def change_stock_adjust(lot_id: str, change: int) -> int:
+    """Списано вручную: +N убавляет остаток, −N возвращает. -> новое значение"""
     with sqlite3.connect(DB_PATH) as db:
-        return db.execute("DELETE FROM orders").rowcount
+        db.execute(
+            "INSERT INTO stock_adjust (lot_id, delta) VALUES (?, ?) "
+            "ON CONFLICT(lot_id) DO UPDATE SET delta = delta + excluded.delta",
+            (lot_id, change),
+        )
+        return db.execute("SELECT delta FROM stock_adjust WHERE lot_id = ?", (lot_id,)).fetchone()[0]
+
+
+def get_stock_adjust() -> dict:
+    with sqlite3.connect(DB_PATH) as db:
+        return dict(db.execute("SELECT lot_id, delta FROM stock_adjust").fetchall())
+
+
+def clear_orders() -> int:
+    """Удаляет все покупки и ручные поправки остатков (для тестов). -> сколько покупок удалено"""
+    with sqlite3.connect(DB_PATH) as db:
+        removed = db.execute("DELETE FROM orders").rowcount
+        db.execute("DELETE FROM stock_adjust")
+        return removed
 
 
 def lot_taken_counts() -> dict:
-    """{id подарка: сколько штук уже куплено}"""
+    """{id подарка: сколько штук уже недоступно} = куплено в Максе + списано вручную"""
+    with sqlite3.connect(DB_PATH) as db:
+        taken = dict(db.execute("SELECT lot_id, COUNT(*) FROM orders GROUP BY lot_id").fetchall())
+        for lot_id, delta in db.execute("SELECT lot_id, delta FROM stock_adjust"):
+            taken[lot_id] = taken.get(lot_id, 0) + delta
+    return taken
+
+
+def lot_orders_counts() -> dict:
+    """{id подарка: сколько куплено именно в Максе}"""
     with sqlite3.connect(DB_PATH) as db:
         return dict(db.execute("SELECT lot_id, COUNT(*) FROM orders GROUP BY lot_id").fetchall())
 
@@ -1913,52 +2085,144 @@ async def run_announcement(ann_id: int):
             logging.exception("Не удалось отправить итог рассылки")
 
 
-# «/stock» — сколько каких подарков осталось
+# «/stock» — сколько каких подарков осталось (номера можно использовать в /take и /put)
 @dp.message_created(Command("stock"))
 async def on_stock_command(event: MessageCreated):
     if not ADMIN_CHAT_ID or event.message.recipient.chat_id != ADMIN_CHAT_ID:
         return
-    taken = lot_taken_counts()
+    taken, adjust = lot_taken_counts(), get_stock_adjust()
     lines = ["📦 Остатки подарков (осталось / всего)"]
-    for lot in LOTS:
+    for i, lot in enumerate(LOTS, 1):
         left = max(lot["stock"] - taken.get(lot["id"], 0), 0)
-        lines.append(f"{lot['name']}: {left} / {lot['stock']}" + ("  — закончилась" if left == 0 else ""))
+        line = f"{i}. {lot['name']}: {left} / {lot['stock']}"
+        manual = adjust.get(lot["id"], 0)
+        if manual:
+            line += f" (вручную {'−' if manual > 0 else '+'}{abs(manual)})"
+        if left == 0:
+            line += " — закончилась"
+        lines.append(line)
+    lines.append("\nПоправить: /take ручка 2 (убавить), /put ручка 2 (вернуть)")
     await event.message.answer("\n".join(lines))
 
 
-# «/warmup» — один раз прогнать все картинки через MAX, чтобы у участников они открывались мгновенно
-# (токены запоминаются в базе). Запускайте после загрузки или замены картинок.
-@dp.message_created(Command("warmup"))
-async def on_warmup(event: MessageCreated):
+# «/export» — выгрузка в Excel (участники, покупки, задания, остатки) для сверки с ВК
+@dp.message_created(Command("export"))
+async def on_export(event: MessageCreated):
     if not ADMIN_CHAT_ID or event.message.recipient.chat_id != ADMIN_CHAT_ID:
         return
-    names = sorted({p.stem for p in IMAGES_DIR.glob("*") if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")})
-    if not names:
-        await event.message.answer("В папке images/ нет картинок.")
+    await event.message.answer("Готовлю выгрузку в Excel…")
+    _background(_run_export())
+
+
+async def _run_export():
+    now = datetime.now(MSK)
+    path = Path(tempfile.gettempdir()) / f"chuvgu_export_{now:%Y%m%d_%H%M}.xlsx"
+    try:
+        await asyncio.to_thread(build_export, path)   # в отдельном потоке — бот не подвисает
+        from maxapi.types import InputMedia
+        await bot.send_message(
+            chat_id=ADMIN_CHAT_ID,
+            text=f"📊 Выгрузка на {now:%d.%m %H:%M} (МСК): участников {count_registered()}, покупок {orders_summary()[0]}.",
+            attachments=[InputMedia(path=str(path))],
+        )
+    except ImportError:
+        await bot.send_message(chat_id=ADMIN_CHAT_ID, text="Для выгрузки нужен пакет openpyxl (добавьте в requirements.txt).")
+    except Exception:
+        logging.exception("Не удалось сформировать или отправить выгрузку")
+        await bot.send_message(chat_id=ADMIN_CHAT_ID, text="Не удалось сформировать выгрузку — подробности в логе.")
+    finally:
+        path.unlink(missing_ok=True)
+
+
+# --- ручная правка остатков: «/take ручка 2» (убавить), «/put ручка 2» (вернуть) ---
+def _norm(text: str) -> str:
+    return text.lower().replace("ё", "е").strip()
+
+
+def find_lot(query: str):
+    """-> (подарок, None) | (None, сообщение). Ищет по номеру из /stock, точному названию или его части."""
+    q = _norm(query)
+    if not q:
+        return None, "Укажите подарок: название или номер из списка /stock."
+    if q.isdigit():
+        i = int(q)
+        return (LOTS[i - 1], None) if 1 <= i <= len(LOTS) else (None, f"Нет подарка с номером {i}.")
+    exact = [lot for lot in LOTS if q in (_norm(lot["name"]), _norm(lot.get("short", "")))]
+    if len(exact) == 1:
+        return exact[0], None
+    found = exact or [lot for lot in LOTS if q in _norm(lot["name"])]
+    if len(found) == 1:
+        return found[0], None
+    if not found:
+        return None, f"Подарок «{query}» не найден. Список: /stock"
+    return None, "Подходит несколько: " + ", ".join(f"{LOTS.index(l) + 1}. {l['name']}" for l in found) + ". Уточните название или укажите номер."
+
+
+async def _adjust_stock(event: MessageCreated, sign: int, command: str):
+    parts = (event.message.body.text or "").split()[1:]
+    count = 1
+    if len(parts) > 1 and parts[-1].isdigit():
+        count, parts = int(parts[-1]), parts[:-1]
+    if count <= 0 or not parts:
+        await event.message.answer(f"Использование: /{command} ручка 2 (подарок — названием или номером из /stock, штук — по умолчанию 1)")
         return
-    await event.message.answer(f"Прогреваю картинки ({len(names)}) — это займёт около минуты. Итог напишу сюда.")
-    _background(_run_warmup(names))
+
+    lot, error = find_lot(" ".join(parts))
+    if error:
+        await event.message.answer(error)
+        return
+    left = max(lot["stock"] - lot_taken_counts().get(lot["id"], 0), 0)
+    if sign > 0 and count > left:
+        await event.message.answer(f"«{lot['name']}»: осталось только {left} — списать {count} нельзя.")
+        return
+    manual = get_stock_adjust().get(lot["id"], 0)   # сколько уже списано вручную
+    if sign < 0 and count > manual:
+        await event.message.answer(
+            f"«{lot['name']}»: вручную списано {max(manual, 0)} шт. — вернуть {count} нельзя "
+            "(остаток не может стать больше исходного)."
+        )
+        return
+
+    change_stock_adjust(lot["id"], sign * count)
+    left = max(lot["stock"] - lot_taken_counts().get(lot["id"], 0), 0)
+    verb = "Списано" if sign > 0 else "Возвращено"
+    text = f"{verb}: {count} шт. «{lot['name']}». Осталось {left} из {lot['stock']}."
+    if left == 0:
+        text += "\n⚠️ Подарок закончился — участники больше не смогут его купить."
+    await event.message.answer(text)
 
 
-async def _run_warmup(names: list[str]):
-    done = cached = failed = 0
-    for name in names:
-        path = find_image(name)
-        if path and get_image_token(image_key(path)):
-            cached += 1
-            continue
-        try:
-            await send_screen_message(f"🖼 {name}", image=name, chat_id=ADMIN_CHAT_ID)
-            done += 1
-        except Exception:
-            failed += 1
-            logging.exception("Прогрев картинки %s не удался", name)
-    ok = bool(get_image_token(image_key(find_image(names[0])))) if find_image(names[0]) else False
-    await bot.send_message(
-        chat_id=ADMIN_CHAT_ID,
-        text=f"🖼 Прогрев готов: загружено {done}, уже было {cached}, ошибок {failed}."
-             + ("" if ok else "\n⚠️ Токены не сохранились — картинки будут грузиться при каждой отправке."),
+@dp.message_created(Command("take"))
+async def on_take_command(event: MessageCreated):
+    if ADMIN_CHAT_ID and event.message.recipient.chat_id == ADMIN_CHAT_ID:
+        await _adjust_stock(event, +1, "take")
+
+
+@dp.message_created(Command("put"))
+async def on_put_command(event: MessageCreated):
+    if ADMIN_CHAT_ID and event.message.recipient.chat_id == ADMIN_CHAT_ID:
+        await _adjust_stock(event, -1, "put")
+
+
+async def notify_admins_purchase(user_id: int, lot: dict, order_id: int):
+    """Сообщение в чат админов о каждой покупке: кто, телефон, что, сколько осталось."""
+    if not ADMIN_CHAT_ID:
+        return
+    fio, phone = get_user_info(user_id)
+    left = max(lot["stock"] - lot_taken_counts().get(lot["id"], 0), 0)
+    text = (
+        f"🛍 Покупка №{order_id}\n"
+        f"Участник: {fio or '—'}\n"
+        f"Телефон: {phone or '—'}\n"
+        f"Подарок: {lot['name']} — {balls(lot['price'])}\n"
+        f"Осталось: {left} из {lot['stock']}"
     )
+    if left == 0:
+        text += "\n⚠️ Подарок закончился."
+    try:
+        await bot.send_message(chat_id=ADMIN_CHAT_ID, text=text)
+    except Exception:
+        logging.exception("Не удалось сообщить о покупке №%s", order_id)
 
 
 # «/resetstock» — вернуть остатки подарков к исходным (для тестов): удаляет ВСЕ покупки,
@@ -1973,7 +2237,7 @@ async def on_resetstock(event: MessageCreated):
     if not (len(parts) > 1 and parts[1].lower() in ("go", "да", "yes")):
         await event.message.answer(
             f"Покупок сейчас: {count} (на {balls(spent)}). Команда удалит ВСЕ покупки у всех участников: "
-            "остатки подарков вернутся к исходным, баллы вернутся участникам.\n"
+            "остатки подарков вернутся к исходным (ручные поправки тоже сбросятся), баллы вернутся участникам.\n"
             "Подтвердить: /resetstock go"
         )
         return
@@ -2004,7 +2268,10 @@ ADMIN_HELP = (
     "(добавьте слово go, чтобы запустить: /send thanks go)\n"
     "/undo thanks, /undo exchange — откатить запуск (только до времени рассылки)\n\n"
     "Витрина\n"
-    "/stock — сколько каких подарков осталось\n"
+    "/stock — остатки подарков (с номерами)\n"
+    "/take ручка 2 — убавить остаток на 2 (купили не в Максе, например в ВК); /put ручка 2 — вернуть\n"
+    "(подарок — названием или номером из /stock; о каждой покупке в Максе бот сам пишет сюда)\n"
+    "/export — выгрузка в Excel: участники, покупки, задания, остатки (для сверки с ВК)\n"
     "/resetstock — вернуть остатки к исходным (удаляет все покупки, баллы возвращаются); подтверждение: go\n\n"
     "Проверка и тесты\n"
     "/preview thanks, /preview exchange — показать себе этап (reset — вернуть реальное время)\n"
@@ -2728,6 +2995,7 @@ async def on_buy(event: MessageCallback):
     if result == "ok":
         track(event, user_id, "orders")   # чтобы экран подтверждения удалился
         paid = TEXT_ORDERED.format(name=lot["name"], price=balls(lot["price"]), left=get_balance(user_id))
+        _background(notify_admins_purchase(user_id, lot, order_id))   # сообщение модераторам
         await show_screen(
             user_id, f"{paid}\n\n{orders_text(user_id)}", orders_keyboard(), "orders", image="gift"
         )
